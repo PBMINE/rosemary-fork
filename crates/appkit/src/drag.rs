@@ -12,7 +12,7 @@ use foundation::geometry::{NSPoint, NSRect, NSSize};
 use objc::object::Id;
 use objc::sel::Sel;
 
-use crate::define::methods;
+use crate::define::{class_methods, methods};
 use crate::keymap::{flags, vk};
 use crate::nsevent::kind;
 
@@ -56,6 +56,8 @@ struct Drag {
     info: Id,
     /// The `NSDraggingSession` the source is passed.
     session: Id,
+    /// The items the drag was begun with, or null for `-dragImage:` drags.
+    items: Id,
     pasteboard: Id,
     source: Id,
     image: Id,
@@ -514,6 +516,7 @@ fn begin(source: Id, pasteboard: Id, image: Id, at: NSPoint, image_at: NSPoint) 
     let drag = Drag {
         info: instance(c"NSDragDestination"),
         session: instance(c"NSDraggingSession"),
+        items: std::ptr::null_mut(),
         pasteboard: objc::arc::retain(pasteboard),
         source: objc::arc::retain(source),
         image: objc::arc::retain(image),
@@ -543,6 +546,7 @@ fn finish(operation: usize) {
     for object in [
         drag.info,
         drag.session,
+        drag.items,
         drag.pasteboard,
         drag.source,
         drag.image,
@@ -633,7 +637,7 @@ unsafe extern "C" fn set_dragging_frame(receiver: Id, _sel: Sel, frame: NSRect, 
     let bytes = numbers.into_iter().flat_map(f64::to_ne_bytes).collect();
     let data = corefoundation::collections::new_data(bytes) as Id;
     let key = &ITEM_FRAME as *const u8 as *const std::ffi::c_void;
-    objc::arc::set_associated(receiver, key, data);
+    objc::arc::set_associated_with_policy(receiver, key, data, objc::arc::OBJC_ASSOCIATION_RETAIN);
     objc::arc::release(data);
     // SAFETY: the property's own setter.
     unsafe { crate::props::set_retained(receiver, objc::sel::get("setContents:"), contents) };
@@ -660,6 +664,166 @@ unsafe extern "C" fn dragging_frame(receiver: Id, _sel: Sel) -> NSRect {
             height: number(3),
         },
     }
+}
+
+#[repr(C)]
+pub struct DraggingImageComponent {
+    isa: *const std::ffi::c_void,
+    key: Id,
+    contents: Id,
+    frame: NSRect,
+}
+
+pub const COMPONENT_INSTANCE_SIZE: usize = std::mem::size_of::<DraggingImageComponent>();
+
+/// # Safety
+///
+/// `object` must be an `NSDraggingImageComponent` this runtime allocated.
+unsafe fn component_of<'a>(object: Id) -> &'a mut DraggingImageComponent {
+    // SAFETY: the caller's obligation.
+    unsafe { &mut *(object as *mut DraggingImageComponent) }
+}
+
+/// `-setDraggingFrame:`: the frame alone, keeping the contents already set.
+unsafe extern "C" fn set_dragging_frame_only(receiver: Id, sel: Sel, frame: NSRect) {
+    let contents = crate::props::object(receiver, "contents");
+    // SAFETY: an `NSDraggingItem`, with the contents it already carries.
+    unsafe { set_dragging_frame(receiver, sel, frame, contents) };
+}
+
+/// Where an item keeps its `-imageComponentsProvider` block.
+static ITEM_PROVIDER: u8 = 0;
+
+fn provider_key() -> *const std::ffi::c_void {
+    &ITEM_PROVIDER as *const u8 as *const std::ffi::c_void
+}
+
+unsafe extern "C" fn item_image_components_provider(receiver: Id, _sel: Sel) -> Id {
+    // Nil or the copied block the setter stored.
+    objc::arc::associated(receiver, provider_key())
+}
+
+unsafe extern "C" fn set_item_image_components_provider(receiver: Id, _sel: Sel, provider: Id) {
+    let copied = match provider.is_null() {
+        true => provider,
+        false => objc::block::copy(provider),
+    };
+    objc::arc::set_associated_with_policy(
+        receiver,
+        provider_key(),
+        copied,
+        objc::arc::OBJC_ASSOCIATION_RETAIN,
+    );
+    if !copied.is_null() {
+        objc::block::release(copied);
+    }
+}
+
+fn component_with(contents: Id, frame: NSRect) -> Id {
+    let component = instance(c"NSDraggingImageComponent");
+    // SAFETY: a fresh component this runtime allocated.
+    let body = unsafe { component_of(component) };
+    body.contents = objc::arc::retain(contents);
+    body.frame = frame;
+    component
+}
+
+fn provider_components(provider: Id) -> Vec<Id> {
+    // SAFETY: a block literal of `NSArray * (^)(void)`, copied by the setter.
+    let Some(invoke) = (unsafe { objc::block::invoke(provider) }) else {
+        return Vec::new();
+    };
+    // SAFETY: the block's prototype.
+    let array = unsafe {
+        let f: unsafe extern "C" fn(Id) -> Id = std::mem::transmute(invoke);
+        f(provider)
+    };
+    crate::collection::elements(array)
+        .into_iter()
+        .map(objc::arc::retain)
+        .collect()
+}
+
+unsafe extern "C" fn item_image_components(receiver: Id, _sel: Sel) -> Id {
+    let provider = objc::arc::associated(receiver, provider_key());
+    let mut components = match provider.is_null() {
+        false => provider_components(provider),
+        true => Vec::new(),
+    };
+    let contents = crate::props::object(receiver, "contents");
+    if components.is_empty() && !contents.is_null() {
+        // SAFETY: an `NSDraggingItem`.
+        let frame = unsafe { dragging_frame(receiver, objc::sel::get("draggingFrame")) };
+        components.push(component_with(
+            contents,
+            NSRect {
+                origin: NSPoint::default(),
+                size: frame.size,
+            },
+        ));
+    }
+    let array = crate::collection::array(&components);
+    for component in components {
+        objc::arc::release(component);
+    }
+    array
+}
+
+unsafe extern "C" fn component_with_key(_receiver: Id, _sel: Sel, key: Id) -> Id {
+    let component = instance(c"NSDraggingImageComponent");
+    // SAFETY: a fresh component this runtime allocated.
+    unsafe { component_of(component) }.key = objc::arc::retain(key);
+    objc::arc::autorelease(component)
+}
+
+unsafe extern "C" fn component_init_with_key(receiver: Id, _sel: Sel, key: Id) -> Id {
+    // SAFETY: a component this runtime allocated.
+    let body = unsafe { component_of(receiver) };
+    objc::arc::release(body.key);
+    body.key = objc::arc::retain(key);
+    receiver
+}
+
+unsafe extern "C" fn component_key(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a component this runtime allocated.
+    unsafe { component_of(receiver) }.key
+}
+
+unsafe extern "C" fn set_component_key(receiver: Id, _sel: Sel, key: Id) {
+    // SAFETY: a component this runtime allocated.
+    let body = unsafe { component_of(receiver) };
+    objc::arc::release(body.key);
+    body.key = objc::arc::retain(key);
+}
+
+unsafe extern "C" fn component_contents(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a component this runtime allocated.
+    unsafe { component_of(receiver) }.contents
+}
+
+unsafe extern "C" fn set_component_contents(receiver: Id, _sel: Sel, contents: Id) {
+    // SAFETY: a component this runtime allocated.
+    let body = unsafe { component_of(receiver) };
+    objc::arc::release(body.contents);
+    body.contents = objc::arc::retain(contents);
+}
+
+unsafe extern "C" fn component_frame(receiver: Id, _sel: Sel) -> NSRect {
+    // SAFETY: a component this runtime allocated.
+    unsafe { component_of(receiver) }.frame
+}
+
+unsafe extern "C" fn set_component_frame(receiver: Id, _sel: Sel, frame: NSRect) {
+    // SAFETY: a component this runtime allocated.
+    unsafe { component_of(receiver) }.frame = frame;
+}
+
+unsafe extern "C" fn component_dealloc(receiver: Id, _sel: Sel) {
+    // SAFETY: a component this runtime allocated.
+    let body = unsafe { component_of(receiver) };
+    objc::arc::release(body.key);
+    objc::arc::release(body.contents);
+    objc::arc::finalize(receiver);
 }
 
 /// `-[NSView beginDraggingSessionWithItems:event:source:]`, which returns
@@ -725,6 +889,9 @@ unsafe extern "C" fn begin_dragging_session(
         on_screen(pointer),
         on_screen(corner),
     );
+    update(|drag| {
+        drag.items = objc::arc::retain(crate::collection::array(&items));
+    });
     // SAFETY: `-performSelector:withObject:afterDelay:` is
     // `void (id, SEL, SEL, id, NSTimeInterval)`; it retains the session.
     unsafe {
@@ -808,6 +975,78 @@ unsafe extern "C" fn location_on_screen(_receiver: Id, _sel: Sel) -> NSPoint {
     current().map_or(NSPoint::default(), |drag| drag.at)
 }
 
+unsafe extern "C" fn session_dragged_image_location(_receiver: Id, _sel: Sel) -> NSPoint {
+    current().map_or(NSPoint::default(), |drag| image_origin(&drag))
+}
+
+unsafe extern "C" fn session_valid_items(receiver: Id, sel: Sel) -> isize {
+    // SAFETY: the integer storage `-setNumberOfValidItemsForDrop:` writes.
+    let stored = unsafe { crate::props::get_integer(receiver, sel) } as isize;
+    match stored {
+        0 => current().map_or(0, |drag| {
+            crate::collection::elements(drag.items).len() as isize
+        }),
+        count => count,
+    }
+}
+
+unsafe extern "C" fn session_spring_highlight(_receiver: Id, _sel: Sel) -> isize {
+    0
+}
+
+unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
+
+unsafe extern "C" fn ignored_point(_receiver: Id, _sel: Sel, _point: NSPoint) {}
+
+unsafe extern "C" fn enumerate_session_items(
+    _receiver: Id,
+    _sel: Sel,
+    _options: usize,
+    _view: Id,
+    classes: Id,
+    _search_options: Id,
+    block: Id,
+) {
+    // FIXME (ACCURACY): items are handed over with their writers as they
+    // stand, not converted to the first class that can read them.
+    let Some(drag) = current() else { return };
+    let wanted: Vec<usize> = crate::collection::elements(classes)
+        .into_iter()
+        .map(|class| class as usize)
+        .collect();
+    // SAFETY: a block literal of `void (^)(NSDraggingItem *, NSInteger, BOOL *)`.
+    let Some(invoke) = (unsafe { objc::block::invoke(block) }) else {
+        return;
+    };
+    for (index, item) in crate::collection::elements(drag.items)
+        .into_iter()
+        .enumerate()
+    {
+        if !wanted.is_empty() {
+            let writer = crate::props::object(item, "item");
+            // SAFETY: null or an object this runtime allocated.
+            let class = unsafe { objc::object::class_of(writer) };
+            let matches = class.is_some_and(|class| {
+                class
+                    .chain()
+                    .any(|ancestor| wanted.contains(&(objc::class::ptr(ancestor) as usize)))
+            });
+            if !matches {
+                continue;
+            }
+        }
+        let mut stop: u8 = 0;
+        // SAFETY: the block's prototype, with a live stop flag.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Id, isize, *mut u8) = std::mem::transmute(invoke);
+            f(block, item, index as isize, &mut stop);
+        }
+        if stop != 0 {
+            break;
+        }
+    }
+}
+
 pub(crate) fn install() {
     let class = |name| objc::class::lookup(name).expect("declared in `classes`");
     methods!(class(c"NSWindow"), {
@@ -839,17 +1078,48 @@ pub(crate) fn install() {
         "setDraggingFrame:contents:" => set_dragging_frame,
             c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "draggingFrame" => dragging_frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setDraggingFrame:" => set_dragging_frame_only,
+            c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "imageComponents" => item_image_components, c"@16@0:8";
+        "imageComponentsProvider" => item_image_components_provider, c"@16@0:8";
+        "setImageComponentsProvider:" => set_item_image_components_provider, c"v24@0:8@?16";
     });
     crate::props::properties!(class(c"NSDraggingSession"), {
         integer "draggingFormation", "setDraggingFormation:";
         bool "animatesToStartingPositionsOnCancelOrFail",
             "setAnimatesToStartingPositionsOnCancelOrFail:";
+        integer "draggingLeaderIndex", "setDraggingLeaderIndex:";
+        bool "animatesToDestination", "setAnimatesToDestination:";
     });
     methods!(class(c"NSDraggingSession"), {
         "_track" => track_session, c"v16@0:8";
         "draggingPasteboard" => dragging_pasteboard, c"@16@0:8";
         "draggingSequenceNumber" => dragging_sequence_number, c"q16@0:8";
         "draggingLocation" => location_on_screen, c"{CGPoint=dd}16@0:8";
+        "draggingSource" => dragging_source, c"@16@0:8";
+        "draggingSourceOperationMask" => dragging_source_operation_mask, c"Q16@0:8";
+        "draggedImage" => dragged_image, c"@16@0:8";
+        "draggedImageLocation" => session_dragged_image_location, c"{CGPoint=dd}16@0:8";
+        "numberOfValidItemsForDrop" => session_valid_items, c"q16@0:8";
+        "setNumberOfValidItemsForDrop:" => crate::props::set_integer, c"v24@0:8q16";
+        "springLoadingHighlight" => session_spring_highlight, c"q16@0:8";
+        "resetSpringLoading" => ignored, c"v16@0:8";
+        "slideDraggedImageTo:" => ignored_point, c"v32@0:8{CGPoint=dd}16";
+        "enumerateDraggingItemsWithOptions:forView:classes:searchOptions:usingBlock:" =>
+            enumerate_session_items, c"v56@0:8Q16@24@32@40@?48";
+    });
+    class_methods!(class(c"NSDraggingImageComponent"), {
+        "draggingImageComponentWithKey:" => component_with_key, c"@24@0:8@16";
+    });
+    methods!(class(c"NSDraggingImageComponent"), {
+        "initWithKey:" => component_init_with_key, c"@24@0:8@16";
+        "key" => component_key, c"@16@0:8";
+        "setKey:" => set_component_key, c"v24@0:8@16";
+        "contents" => component_contents, c"@16@0:8";
+        "setContents:" => set_component_contents, c"v24@0:8@16";
+        "frame" => component_frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setFrame:" => set_component_frame, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "dealloc" => component_dealloc, c"v16@0:8";
     });
 }
 
@@ -1030,5 +1300,50 @@ mod tests {
         assert_eq!(ended, Some(operation::NONE));
         assert_eq!(heard(), ["entered", "exited"]);
         finish(operation::NONE);
+    }
+
+    #[test]
+    fn an_items_contents_become_its_image_component() {
+        crate::bootstrap();
+        let contents = foundation::string::from_str("payload");
+        let item = instance(c"NSDraggingItem");
+        // SAFETY: `-setDraggingFrame:contents:` is `void (id, SEL, NSRect, id)`.
+        unsafe {
+            set_dragging_frame(
+                item,
+                objc::sel::get("setDraggingFrame:contents:"),
+                NSRect {
+                    size: NSSize {
+                        width: 12.0,
+                        height: 34.0,
+                    },
+                    ..NSRect::default()
+                },
+                contents,
+            );
+        }
+        // SAFETY: an `NSDraggingItem` whose frame was just set.
+        let read_back = unsafe { dragging_frame(item, objc::sel::get("draggingFrame")) };
+        assert_eq!(read_back.size.width, 12.0);
+        // SAFETY: `-imageComponents` is `NSArray *(id, SEL)`.
+        let components = unsafe { item_image_components(item, objc::sel::get("imageComponents")) };
+        let components = crate::collection::elements(components);
+        assert_eq!(components.len(), 1);
+        let component = components[0];
+        // SAFETY: a component made above from the contents and frame.
+        unsafe {
+            assert_eq!(
+                component_contents(component, objc::sel::get("contents")),
+                contents
+            );
+            assert_eq!(
+                component_frame(component, objc::sel::get("frame"))
+                    .size
+                    .width,
+                12.0
+            );
+        }
+        objc::arc::release(contents);
+        objc::arc::release(item);
     }
 }

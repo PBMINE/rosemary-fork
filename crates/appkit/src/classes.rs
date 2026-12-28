@@ -195,6 +195,11 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSDragDestination", None, 0),
     ("NSDraggingSession", None, 0),
     ("NSDraggingItem", None, 0),
+    (
+        "NSDraggingImageComponent",
+        None,
+        crate::drag::COMPONENT_INSTANCE_SIZE,
+    ),
     // One tooltip rectangle and its text; see `crate::tooltip`.
     ("NSToolTip", None, crate::tooltip::INSTANCE_SIZE),
     ("NSAccessibilityElement", None, 0),
